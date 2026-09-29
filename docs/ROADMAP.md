@@ -11,14 +11,14 @@ Every phase ends with a **demo checkpoint**: something a human can open and see.
 
 | ID | Task | SPEC | Acceptance |
 |---|---|---|---|
-| P0.1 | Monorepo scaffold per CLAUDE.md layout; Makefile with all commands (stubs allowed); `.editorconfig`, `.gitignore`, pre-commit (ruff, prettier) | — | `make up` starts postgres, redis, minio, api, worker, web; `make check` runs green |
+| P0.1 | Monorepo scaffold per CLAUDE.md layout; Makefile with all commands (stubs allowed); `.editorconfig`, `.gitignore`, pre-commit (ruff, prettier). First verify Docker can run the stack; if not, add `make up-native` that uses locally installed Postgres/Redis/MinIO binaries, and record which mode is used | — | `make up` (or `make up-native`) starts postgres, redis, minio, api, worker, web; `make check` runs green |
 | P0.2 | Backend core: pydantic-settings config, structured logging, DB session, Alembic, health endpoint `/api/v1/health` | §2, §17 | Health returns DB + Redis status; migrations run |
 | P0.3 | Tenancy: organizations, users, memberships, RLS policies, `app.current_org_id` per request/job, test helper for cross-tenant checks | §3, §4.1 | Cross-tenant read test passes for every table; app role cannot bypass RLS |
-| P0.4 | Auth: signup, login, logout, refresh rotation, Google OAuth, `GET /me`, roles, audit log | §3 | Auth tests incl. token rotation and revoked refresh; rate limit on login |
+| P0.4 | Auth: signup, login, logout, refresh rotation, Google OAuth (behind a feature flag; enabled when credentials are configured), `GET /me`, roles, audit log | §3 | Auth tests incl. token rotation and revoked refresh; rate limit on login |
 | P0.5 | Celery worker + beat wiring, job table, `GET /jobs/{id}` + SSE progress | §2, §14 | Dummy job reports progress to the UI live |
 | P0.6 | Web: Next.js app, Tailwind, shadcn/ui, theme tokens (light/dark), ECharts theme, money formatter (lakh/crore) with tests, app shell (sidebar, top bar, org switcher, ⌘K palette), auth pages | §15.1 | Log in, switch theme, see empty Overview page; Vitest covers money formatter edge cases (0, negatives, 99,999, 1 L, 1 Cr, 1,000 Cr) |
 | P0.7 | OpenAPI → TS client generation; typed fetch hooks with TanStack Query | §14 | `make api-client` regenerates; CI fails if client is stale |
-| P0.8 | CI (GitHub Actions): lint, types, tests, build; staging deploy config | §18 | Pipeline green on a PR |
+| P0.8 | CI (GitHub Actions): lint, types, tests, build; staging deploy config written but not executed until a hosting account exists | §18 | Pipeline green on a PR |
 
 **Demo checkpoint:** sign up → create org → empty dashboard in light/dark on desktop and phone width.
 
@@ -90,7 +90,7 @@ Every phase ends with a **demo checkpoint**: something a human can open and see.
 | ID | Task | SPEC | Acceptance |
 |---|---|---|---|
 | P5.1 | Weekly historical rep snapshots + scorecard metrics + labels + bootstrap CIs | §9.1 | — |
-| P5.2 | Probability offset δ_r and timing multiplier τ_r (shrinkage) as `rep_calibration` model | §9.2 | Spearman(δ, true optimism) ≥ 0.6 |
+| P5.2 | Probability offset δ_r and timing multiplier τ_r (shrinkage) as `rep_calibration` model | §9.2 | Spearman(scorecard bias ratio, true optimism) ≥ 0.6 and Spearman(δ, optimism) ≤ −0.4 |
 | P5.3 | Apply in runs; store `rep_adjust_logit` per deal | §4.7 | — |
 | P5.4 | UI: Reps page (scorecards, optimism↔sandbagging scale with CI), rep detail, manager/rep permissions | §15.2 (5) | Rep sees only own scorecard (test) |
 

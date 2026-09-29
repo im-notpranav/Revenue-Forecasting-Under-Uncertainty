@@ -83,7 +83,8 @@ Makefile
    (default 4 = April). All fiscal-period logic goes through one module: `app/core/fiscal.py`.
 3. **Every tenant table has `org_id`** and an RLS policy. Every request sets `app.current_org_id`.
    Write a test for every new table proving cross-tenant reads return nothing.
-4. **Deal history is append-only.** `deal_events` rows are never updated or deleted.
+4. **Deal history is append-only.** `deal_events` rows are never updated or deleted, except by
+   the organization-purge function (SPEC §4.4) when a whole org is deleted.
 5. **Snapshots and forecast runs are immutable and reproducible.** A run records snapshot id, every
    model version id, all parameters and the RNG seed. Re-running with the same inputs must produce
    identical outputs (there is a test for this).

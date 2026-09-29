@@ -35,6 +35,8 @@ change in the forecast** in terms of specific deals and specific model factors.
 - **Snapshot:** a frozen copy of all deal/account/rep/invoice state at an instant (`as_of`).
 - **Forecast run:** the result of applying a specific set of model versions to a snapshot.
 - **Horizon:** 30, 60 or 90 days, **cumulative** from `as_of` (60-day includes the first 30).
+- **Fiscal year naming:** a fiscal year is named by the calendar year in which it **ends**, as `FY` + two digits
+  (Apr 2026–Mar 2027 = `FY27`; for a January-start org, Jan–Dec 2026 = `FY26`). Period keys: `FY27-Q3`, `FY27-M07`.
 - **Fiscal period target:** a calendar-anchored period (fiscal month/quarter/year). Its forecast is
   `actual booked so far in the period + expected from open deals in the rest of the period`.
 - **Scenario outputs:** Worst = P10, Expected = **mean**, Best = P90 of the simulated distribution.
@@ -76,7 +78,11 @@ Users can also trigger a run manually (it creates a fresh snapshot first).
 ## 3. Multi-tenancy, auth, security
 
 - Shared database, shared schema. Every tenant table has `org_id UUID NOT NULL` + index.
-- **RLS:** `CREATE POLICY tenant_isolation ON <table> USING (org_id = current_setting('app.current_org_id')::uuid)`.
+- **RLS:** `CREATE POLICY tenant_isolation ON <table> USING (org_id = current_setting('app.current_org_id', true)::uuid)`.
+  The `true` (missing_ok) argument makes an unset org id return **no rows** instead of raising an error.
+  **Exception — `memberships`:** before an org is selected (login, org switcher) a user must see their own
+  memberships, so this table gets an additional policy `USING (user_id = current_setting('app.current_user_id', true)::uuid)`.
+  The API sets `app.current_user_id` for every authenticated request.
   The API sets `SET LOCAL app.current_org_id` inside each request transaction. Workers do the same per job.
   The app DB role is **not** a superuser and does not bypass RLS. Migrations run as a separate owner role.
 - **Auth:** email+password (argon2id) and Google OAuth. Session = signed JWT in an httpOnly, Secure,
@@ -124,7 +130,11 @@ occurred_at timestamptz, source enum(csv,hubspot,zoho,salesforce,synthetic,manua
 
 `event_type ∈ {created, stage_changed, amount_changed, close_date_changed, owner_changed,
 probability_changed, forecast_category_changed, won, lost, reopened}`.
-Index `(org_id, deal_id, occurred_at)`. **Never update or delete rows.** Re-imports are idempotent via a
+Index `(org_id, deal_id, occurred_at)`. **Never update or delete rows** — enforced by a trigger that rejects
+UPDATE/DELETE. **Sole exception: organization deletion (§17).** It runs through a `SECURITY DEFINER`
+function `purge_organization(org_id)` owned by the migration role, which sets a transaction-local flag
+(`app.purging_org = <org_id>`) that the trigger checks; the flag only permits deleting rows of that org.
+The app role cannot set the flag directly (only via the function, callable by the org-deletion job). Re-imports are idempotent via a
 `dedupe_key` (hash of deal external id + field + new_value + occurred_at) with a unique index.
 
 `activities(org_id, deal_id, type enum(call,email,meeting,note,task), occurred_at)` — only counts/timestamps
@@ -162,10 +172,10 @@ that reconstructing "now" from events equals the live `deals` table.
   reason_codes jsonb          -- top SHAP drivers [{feature, direction, text, impact}]
   risk_flags text[]           -- zombie, slipping, whale, late_payer, stale, pushed_repeatedly
 )` PK(run_id, deal_id)
-- `forecast_receivable_results(run_id, invoice_id, ec_30, ec_60, ec_90)`
+- `forecast_receivable_results(run_id, org_id, invoice_id, ec_30, ec_60, ec_90)`
 - `forecast_scenarios(run_id, org_id, target text, metric enum(booked,collected), mean, p10, p50, p90,
   stdev, histogram jsonb)` — `target` is `h30|h60|h90` or a fiscal period key like `FY27-Q3`, `FY27-M07`
-- `forecast_concentration(run_id, target, hhi, effective_n, top1_share, top5_share, stress_top3_lost_mean, stress_top3_lost_p10, by_account jsonb)`
+- `forecast_concentration(run_id, org_id, target, hhi, effective_n, top1_share, top5_share, stress_top3_lost_mean, stress_top3_lost_p10, by_account jsonb)`
 - `forecast_explanations(org_id, from_run_id, to_run_id, target, metric, previous_value, current_value,
   components jsonb, deal_contributions jsonb, range_change jsonb, narrative text, created_at)`
 - `forecast_accuracy(org_id, run_id, target, metric, window_end, actual, mean, p10, p50, p90,
@@ -213,7 +223,14 @@ Optional write-back (behind a toggle): custom deal fields `pipecast_win_probabil
 ## 6. Feature engineering (point-in-time)
 
 ### 6.1 Observation sampling for training
-For every deal closed (won or lost) before the training cutoff, create observations every 7 days from
+**Win model (label = eventual win/loss):** only deals with a known outcome can be labelled, and
+restricting to closed deals would over-represent short-cycle deals. So use a **cohort cutoff**: include deals
+`created_in_crm_at <= training_cutoff − c_seg`, where `c_seg` is the segment's 90th-percentile won cycle length
+(computed on the training data). Deals in that cohort still open at the cutoff are excluded (they are few by
+construction); log the excluded share in the model metrics. The timing model uses a different approach
+(censoring, §8.1).
+
+For every labelled deal, create observations every 7 days from
 `created_in_crm_at` until the day before `closed_at` (cap 52 per deal; weight each observation by
 `1/n_observations_of_deal` so long deals don't dominate). For each observation date `t`, reconstruct the
 deal state from `deal_events` with `occurred_at <= t`.
@@ -277,6 +294,10 @@ used identically for training observations and for scoring a live snapshot.
 
 ### 8.1 Time-to-close given win
 - Target: days from observation `t` to `closed_at`, for observations of deals that were **won**.
+- **Censoring:** include observations of deals still **open** at the training cutoff as right-censored
+  (duration = cutoff − t, event = 0). Deals that were **lost** are also treated as censored at their loss date
+  (they never reached a win). This avoids learning cycles that are too short — critical for GOV (~210-day
+  cycles) with only ~3 years of history. `close_cdf` is therefore `P(T ≤ k | would win)`.
 - Model: `lifelines.LogNormalAFTFitter` (compare Weibull AFT by AIC; keep the better) with covariates:
   segment, log_amount, stage_order, days_in_stage, n_close_pushes, days_to_expected_close (clipped −90..365),
   deal_type.
@@ -287,7 +308,7 @@ used identically for training observations and for scoring a live snapshot.
 ### 8.2 Seasonality
 - Estimate monthly multipliers `s_m` (fiscal month m=1..12) = observed won-deal closes in month m ÷
   expected closes under a model without seasonality, averaged over available years, shrunk toward 1
-  with weight `n_years/(n_years+1)`, normalized so mean(s)=1.
+  with weight `n_years/(n_years+0.5)` (≈0.86 with 3 years), normalized so mean(s)=1.
 - Apply by reweighting the daily close density: `f'(k) ∝ f(k) × s_{month(as_of+k)}`, renormalized over
   k=1..365 and the tail beyond 365 kept as-is. Stored as its own model version so its effect is attributable.
 - Also compute a quarter-end uplift for the last 10 days of each fiscal quarter if it is significant (bootstrap CI excludes 1).
@@ -317,7 +338,11 @@ Using historical snapshots (weekly, reconstructed) of each rep's open deals:
   `insufficient_data` if < 15 closed deals. Show a 90% bootstrap CI for the ratio.
 
 ### 9.2 Correction applied in forecasts
-- **Probability:** per-rep logit offset `δ_r`. Fit a logistic regression on the validation observations:
+- **Data split (avoid double-dipping):** the time-ordered labelled data is split into three consecutive
+  blocks: oldest → train the win model; middle → fit isotonic calibration; newest → fit rep offsets δ_r and
+  τ_r. When fewer than 200 labelled deals fall in the newest block, merge middle+newest and use 5-fold
+  cross-fitting by deal for δ_r (log this in model metrics).
+- **Probability:** per-rep logit offset `δ_r`. Fit a logistic regression on the rep-calibration block:
   `logit P(win) = logit(p_win_model) + δ_r` with L2 penalty (equivalent to shrinking δ toward 0;
   choose penalty by CV). Apply `p_win = sigmoid(logit(p_win_model) + δ_r)`. New reps → δ=0.
 - **Timing:** per-rep time-scale multiplier `τ_r` (AFT scale adjustment) from residuals of the timing model,
@@ -375,7 +400,9 @@ Fiscal period targets add actual booked/collected to date.
 
 ### 11.2 Baseline
 Every run also computes the traditional forecast: `Σ amount × stage_default_probability` for open deals
-with rep expected close date inside the window. Stored in `summary.baseline` and used in accuracy comparisons.
+with rep expected close date inside the window. **Open deals whose expected close date is already in the
+past are counted in every horizon** (as most CRMs' naive forecasts do) — this is the behaviour Pipecast is
+meant to beat, so the baseline must reproduce it. Stored in `summary.baseline` and used in accuracy comparisons.
 
 ---
 
@@ -395,9 +422,15 @@ no simulation; stored with `trigger=counterfactual`).
 ### 12.3 Target alignment
 - **Fiscal period targets:** `E = actual_to_date + Σ_d expected_remaining(d)`. Comparable across runs directly.
 - **Rolling horizons:** windows differ (A: (t_A, t_A+h], B: (t_B, t_B+h]). Add a **window roll** component:
-  `W = E_A' − E_A` where `E_A'` evaluates run A's per-deal distributions on B's window
-  (possible because `close_cdf` is stored daily: `P(t_B − t_A < T ≤ t_B − t_A + h)` re-conditioned on
-  the deal not having closed yet if it is still open in B). Then data/model decomposition is done from E_A'.
+  `W = E_A' − E_A` where `E_A'` evaluates run A's per-deal distributions on B's window, **unconditionally**:
+  `P(t_B − t_A < T ≤ t_B − t_A + h)` from A's stored daily `close_cdf`. It uses **only run A's data** — no
+  conditioning on anything observed in B.
+- **The "previous" value for every later step is `E_A'`, not `E_A`.** Deal-level comparisons in §12.4 use
+  `E_A'(d)` wherever the table says `E_A(d)`, so that `E_A + W + Σ(data components) + Σ(model components) = E_B` exactly.
+  For fiscal-period targets there is no window roll (`E_A' = E_A`).
+- For rolling targets, a deal won between A and B necessarily closed **before** B's window starts, so it
+  always falls in "Won before window" (contribution `−E_A'(d)`). "Won (vs expectation)" applies to
+  fiscal-period targets only.
 
 ### 12.4 Deal-level data decomposition (C vs A)
 Classify each deal in the union of A and B:
@@ -405,19 +438,28 @@ Classify each deal in the union of A and B:
 |---|---|---|
 | Open in B only, created after A | `+E_C(d)` | **New deals** |
 | Open in B only, existed but excluded in A (e.g. reopened, re-mapped stage) | `+E_C(d)` | **Reopened / added** |
-| Open in A, won in B, closed inside target window | `actual_amount − E_A(d)` | **Won (vs expectation)** |
-| Open in A, won in B, closed outside window | `−E_A(d)` | **Won outside window** |
-| Open in A, lost in B | `−E_A(d)` | **Lost deals** |
-| Open in A, deleted/omitted in B | `−E_A(d)` | **Removed / omitted** |
-| Open in both | `E_C(d) − E_A(d)` split by Shapley (below) | Stage moves, close-date changes, amount changes, owner changes, aging & inactivity, activity increase |
+| Open in A, won in B, closed inside target window (fiscal targets only) | `actual_amount − E_A'(d)` | **Won (vs expectation)** |
+| Open in A, won in B, closed outside window (incl. all rolling-target wins) | `−E_A'(d)` | **Won outside window** |
+| Open in A, lost in B | `−E_A'(d)` | **Lost deals** |
+| Open in A, deleted/omitted in B | `−E_A'(d)` | **Removed / omitted** |
+| Open in both | `E_C(d) − E_A'(d)` split by Shapley (below) | Stage moves, close-date changes, amount changes, owner changes, aging & inactivity, activity increase |
 
-**Shapley split for deals open in both.** Group the deal's input changes into k ≤ 6 groups:
-1. `stage` (stage_id, stage_order, days_in_stage reset on stage change)
-2. `close_date` (expected_close_date, n_close_pushes, total_push_days, days_to_expected_close)
-3. `amount` (amount, amount features)
-4. `owner` (owner_rep_id, rep features, rep offset)
-5. `activity` (activity counts, days_since_activity — only the part caused by new activities)
-6. `aging` (pure passage of time: deal_age, days_in_stage growth, days_since_activity growth with no activity)
+**Shapley split for deals open in both.** Shapley players are groups of **raw inputs**, never derived
+features. For each combination, the raw inputs are mixed (A-value or C-value per group) and **all features
+are recomputed from the mixed raw inputs** with the normal feature builder. This way every feature is fully
+determined by the players, and a derived feature that depends on two causes is split automatically
+(e.g. `days_to_expected_close = expected_close_date − as_of` depends on both `close_date` and `aging`).
+k ≤ 7 groups:
+1. `stage` — the deal's stage history (stage events up to the as-of date)
+2. `close_date` — the deal's close-date history (expected_close_date, push events)
+3. `amount` — the deal's amount history
+4. `owner` — owner_rep_id
+5. `activity` — the deal's activity events
+6. `aging` — the as-of date itself (pure passage of time: deal age, days in stage, days since activity,
+   days to expected close all grow)
+7. `context` — everything outside the deal that features read: the owning rep's trailing win rate, the
+   account's prior wins / customer status, and any snapshot-level reference statistics. (Model A's frozen
+   training statistics, e.g. segment median amount, are part of the model and do not change within C vs A.)
 
 Evaluate `E(d)` under all 2^k combinations of {A-value, C-value} per group using model A, and compute exact
 Shapley values φ_g. Σφ_g = E_C(d) − E_A(d) exactly (efficiency). Groups with no change get φ=0 and are
@@ -586,8 +628,11 @@ Output = the canonical CSVs (§5.1) + `truth.json` (hidden parameters).
 - **Macro shock:** one quarter with −20% win propensity across the board (tests the common factor).
 
 ### 16.3 Validation tests using truth
-- Learned rep δ correlates with true optimism (Spearman ≥ 0.6).
-- Learned seasonality multipliers within ±0.2 of truth for ≥ 10 of 12 months.
+- Scorecard probability-bias ratio correlates with true optimism (Spearman ≥ 0.6) — primary check.
+- Learned rep δ correlates negatively with true optimism (Spearman ≤ −0.4) — secondary check (the win
+  model already uses rep_probability, so δ only carries the per-rep residual).
+- Learned seasonality multipliers within ±0.2 of truth for ≥ 10 of 12 months, after **normalising the
+  truth multipliers to mean 1** (the raw §16.2 values average ≈1.02).
 - Segment delay means within ±20%.
 - Win model AUC ≥ 0.75 on holdout; beats stage baseline on Brier.
 - Backtest P10–P90 coverage between 70% and 90%.
@@ -597,12 +642,15 @@ Output = the canonical CSVs (§5.1) + `truth.json` (hidden parameters).
 ## 17. Non-functional requirements
 - Forecast run (snapshot + scoring + 10k sims + explanation) for 2,000 open deals: < 60 s end-to-end on a worker.
 - API p95 < 300 ms for dashboard endpoints (precomputed results, no on-the-fly simulation).
-- Reproducibility: same snapshot + model bundle + seed → byte-identical scenario results.
+- Reproducibility: same snapshot + model bundle + seed → byte-identical scenario results **within the same
+  container image**, with BLAS/LightGBM/numexpr threads pinned (`OMP_NUM_THREADS=1` etc. in workers).
+  Across images, results must agree within 1e-9 relative.
 - Test coverage ≥ 85% on `app/engine`.
 - Observability: structured JSON logs with `org_id`, `run_id`, `job_id`; Sentry for API, worker and web;
   job durations as metrics.
 - Backups: daily Postgres backups, 30-day retention. Object storage versioning on.
 - Data deletion: deleting an org hard-deletes all its rows and objects (async job) — required for trust.
+  Uses `purge_organization()` (§4.4), the only permitted path for deleting `deal_events`.
 
 ## 18. Deployment
 - Dev: Docker Compose. Prod v1: Render or Railway (API, worker, beat, Postgres, Redis) + Vercel (web) +
