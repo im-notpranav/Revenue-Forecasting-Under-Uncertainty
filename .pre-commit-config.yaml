@@ -1,0 +1,17 @@
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.6.9
+    hooks:
+      - id: ruff
+        args: [--fix]
+        files: ^(backend|synthetic)/
+      - id: ruff-format
+        files: ^(backend|synthetic)/
+  - repo: local
+    hooks:
+      - id: prettier
+        name: prettier
+        entry: bash -c 'cd web && pnpm exec prettier --write --ignore-unknown "${@#web/}"' --
+        language: system
+        files: ^web/
+        types_or: [ts, tsx, javascript, json, css, markdown]

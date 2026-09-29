@@ -1,0 +1,131 @@
+name: pipecast
+
+x-build-common: &build-common
+  context: ..
+  network: ${DOCKER_BUILD_NETWORK:-default}
+  args:
+    - HTTPS_PROXY
+    - https_proxy
+  secrets:
+    - ca_bundle
+
+x-backend-env: &backend-env
+  PIPECAST_ENVIRONMENT: local
+  PIPECAST_LOG_JSON: "false"
+  PIPECAST_DATABASE_URL: postgresql+psycopg://pipecast_app:pipecast_app@postgres:5432/pipecast
+  PIPECAST_DATABASE_OWNER_URL: postgresql+psycopg://pipecast_owner:pipecast_owner@postgres:5432/pipecast
+  PIPECAST_REDIS_URL: redis://redis:6379/0
+  PIPECAST_S3_ENDPOINT_URL: http://minio:9000
+  PIPECAST_S3_ACCESS_KEY: pipecast
+  PIPECAST_S3_SECRET_KEY: pipecast-secret
+  PIPECAST_GOOGLE_CLIENT_ID: ${PIPECAST_GOOGLE_CLIENT_ID:-}
+  PIPECAST_GOOGLE_CLIENT_SECRET: ${PIPECAST_GOOGLE_CLIENT_SECRET:-}
+
+x-backend: &backend
+  image: pipecast-backend:dev
+  pull_policy: never # built locally by the `api` service
+  environment: *backend-env
+  depends_on:
+    postgres: { condition: service_healthy }
+    redis: { condition: service_healthy }
+  volumes:
+    - ../backend/app:/app/backend/app
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports: ["${PIPECAST_PG_PORT:-5432}:5432"]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d pipecast"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+    ports: ["${PIPECAST_REDIS_PORT:-6379}:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: pipecast
+      MINIO_ROOT_PASSWORD: pipecast-secret
+    ports: ["9000:9000", "9001:9001"]
+    volumes: [miniodata:/data]
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      minio: { condition: service_healthy }
+    entrypoint: >
+      /bin/sh -c "mc alias set local http://minio:9000 pipecast pipecast-secret &&
+      mc mb --ignore-existing local/pipecast &&
+      mc version enable local/pipecast"
+    restart: "no"
+
+  api:
+    <<: *backend
+    pull_policy: build
+    build:
+      <<: *build-common
+      dockerfile: infra/backend.Dockerfile
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload --reload-dir app
+    ports: ["8000:8000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/health')"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+  worker:
+    <<: *backend
+    command: celery -A app.workers.celery_app worker --loglevel=INFO --concurrency=2
+    depends_on:
+      api: { condition: service_healthy }
+
+  beat:
+    <<: *backend
+    command: celery -A app.workers.celery_app beat --loglevel=INFO --schedule=/tmp/celerybeat-schedule
+    depends_on:
+      api: { condition: service_healthy }
+
+  web:
+    image: pipecast-web:dev
+    pull_policy: build
+    build:
+      <<: *build-common
+      dockerfile: infra/web.Dockerfile
+    environment:
+      API_INTERNAL_URL: http://api:8000
+    ports: ["3000:3000"]
+    volumes:
+      - ../web:/app/web
+      - /app/web/node_modules
+      - /app/web/.next
+    depends_on:
+      api: { condition: service_healthy }
+
+secrets:
+  ca_bundle:
+    file: ${EXTRA_CA_BUNDLE:-./empty-ca.pem}
+
+volumes:
+  pgdata:
+  miniodata:
