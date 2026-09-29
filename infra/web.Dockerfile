@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1.7
 # Build context: repository root. Dev image (next dev); production runs on Vercel (SPEC §18).
 FROM node:22-alpine
 

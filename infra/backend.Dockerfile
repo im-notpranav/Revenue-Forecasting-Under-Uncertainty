@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1.7
 # Build context: repository root.
 FROM python:3.12-slim
 
@@ -13,15 +12,15 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     MKL_NUM_THREADS=1 \
     NUMEXPR_NUM_THREADS=1
 
-COPY --from=ghcr.io/astral-sh/uv:0.8 /uv /usr/local/bin/uv
-
 WORKDIR /app/backend
 COPY backend/pyproject.toml backend/uv.lock ./
 
 # An optional CA bundle secret lets builds run behind a TLS-intercepting proxy
 # (see infra/README.md). It is used only for this step and never stored in the image.
 RUN --mount=type=secret,id=ca_bundle \
-    if [ -s /run/secrets/ca_bundle ]; then export SSL_CERT_FILE=/run/secrets/ca_bundle; fi; \
+    if [ -s /run/secrets/ca_bundle ]; then \
+      export SSL_CERT_FILE=/run/secrets/ca_bundle PIP_CERT=/run/secrets/ca_bundle; fi; \
+    pip install --no-cache-dir "uv>=0.8,<0.9" && \
     uv sync --frozen --no-install-project
 
 COPY backend/ ./
